@@ -43,7 +43,13 @@ export function createApp(env, store, { now = Date.now, send = publish } = {}) {
  const media = mediaRoutes(app, auth, env, store, now);
  app.get('/healthz', (req, res) => res.json({ ok: true }));
  app.get('/api/session', (req, res) => res.json({ authenticated: !!req.session }));
- app.post('/api/login', async (req, res) => {
+ let loginRequests = 0;
+ app.post('/api/login', (req, res, next) => {
+   if (loginRequests >= 8) return res.set('Retry-After', '5').status(429).json({ error: 'Login is busy. Try again shortly.', retryAfter: 5 });
+   loginRequests++;
+   res.once('finish', () => { loginRequests--; });
+   next();
+ }, async (req, res) => {
    const password = req.body?.password;
    if (typeof password !== 'string' || password.length > 256) return res.status(400).json({ error: 'Invalid password' });
    const result = await store.mutate(async s => {
@@ -111,7 +117,13 @@ export function createApp(env, store, { now = Date.now, send = publish } = {}) {
    res.status(result.error ? 409 : 201).json(result);
  });
  // Claim before external I/O; do not automatically retry an ambiguous external side effect.
+ let deliveryBusy = false;
  async function runJob(id) {
+   if (deliveryBusy) return false;
+   deliveryBusy = true;
+   try { await deliverJob(id); return true; } finally { deliveryBusy = false; }
+ }
+ async function deliverJob(id) {
    for (const platform of Object.keys(providers)) {
      const claim = await store.mutate(s => {
        const job = s.jobs.find(j => j.id === id), progress = job?.destinations[platform];
@@ -131,7 +143,7 @@ export function createApp(env, store, { now = Date.now, send = publish } = {}) {
      await store.mutate(s => { const job = s.jobs.find(j => j.id === id); if (job) job.destinations[platform] = result; });
    }
  }
- app.post('/api/jobs/:id/run', auth, async (req, res) => { await runJob(req.params.id); res.json({ ok: true }); });
+ app.post('/api/jobs/:id/run', auth, async (req, res) => { const ran = await runJob(req.params.id); res.status(ran ? 200 : 409).json(ran ? { ok: true } : { error: 'Another delivery is running. Please wait.' }); });
  app.delete('/api/jobs/:id', auth, async (req, res) => {
    const removed = await store.mutate(s => {
      const job = s.jobs.find(j => j.id === req.params.id);
