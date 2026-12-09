@@ -1,417 +1,92 @@
-# AutoShortSync
+# Suga — private short-video publishing workspace
 
-Automatically backs up **every YouTube upload** and syncs it to **Instagram**.
+A replacement for the previous Python backup scripts. Node.js 22+, Express, a self-hosted dashboard, official OAuth connection flows for YouTube, Instagram, Threads and TikTok, and a persistent publishing queue.
 
-When you upload a video to YouTube, a GitHub Actions workflow:
+**Status:** implemented and locally tested; live platform authorization/publishing is **not verified**. No developer credentials or real social accounts are bundled. There is no authorization bypass. The code does not silently connect accounts, scrape passwords, download existing YouTube Shorts, or monitor channels for new posts. Submit an original video URL once to distribute it. The always-on Node process automatically advances submitted jobs. Deployment targets Suga hosting only; no other host integration is included.
 
-1. authenticates to YouTube with **Google OAuth** (refresh token, no manual login),
-2. downloads the video with `yt-dlp`,
-3. saves the video, thumbnail, metadata, description, tags, comments and subtitles
-   into `backups/`,
-4. commits everything to GitHub,
-5. generates an **Instagram caption with all hashtags**, and either
-   **auto-publishes the Reel** or drops a ready-to-post file into
-   `instagram_queue/`.
+## What works in the application
 
-```
-YouTube upload
-      │
-      ▼
-GitHub Actions (every 15 min)
-      │  Google OAuth refresh token → YouTube Data API
-      ▼
-yt-dlp download ──► backups/videos/<id>/video.mp4
-      │              backups/videos/<id>/thumbnail.jpg
-      │              backups/videos/<id>/metadata.json
-      │              backups/videos/<id>/comments.json
-      │              backups/videos/<id>/instagram/caption.txt
-      ▼
-git commit + push ──► GitHub (backup repo / release assets)
-      │
-      ▼
-Instagram Reel (auto-publish)  OR  instagram_queue/<id>/caption.txt (manual)
-```
+- Password-only private workspace. Salted scrypt hashes, never a hardcoded/default password.
+- After **five failed attempts**, the whole workspace is locked for **five minutes**, including attempts with the correct password. The counter is atomic and shared across deployed instances using PostgreSQL; changing an IP header cannot bypass it. Successful login resets the counter. This global policy intentionally permits denial of service through deliberate bad attempts; use host-level rate limiting/WAF too.
+- Eight-hour, non-sliding server-side sessions; random session tokens stored hashed; HttpOnly, SameSite=Lax cookies, Secure and `__Host-` in HTTPS. Logout invalidates the session.
+- Exact-Origin protection for mutations, Helmet security headers, restrictive CSP, no third-party frontend scripts/fonts, no HTML interpolation of captions.
+- OAuth state is single-use, session-bound, ten-minute expiry; Google uses PKCE. Tokens are encrypted at rest with AES-256-GCM. Tokens and client secrets never go to the browser.
+- Each submission has one title, description, and hashtag string. Instagram/Threads/TikTok receive the exact same combined caption; YouTube gets the title separately and that caption in its description. A common 500-character caption limit and 100-character title limit avoid silent truncation. Platforms may render hashtags differently and do not expose identical title/description fields.
+- Instagram and Threads: create video container, poll readiness, publish. **These may be public.** YouTube uploads are **private**; TikTok uses **SELF_ONLY** and disables interactions. No hidden public-posting option.
+- Tokens with refresh tokens (YouTube/TikTok) refresh on use. Instagram/Threads exchange for long-lived tokens at connection time; reconnect when they expire. No automatic Meta refresh scheduler is included.
+- Upload MP4s directly to the app (100 MB per file, 500 MB total, seven-day retention), without an external storage service. Temporary unlisted random links let platforms fetch the files. Anyone holding such a link can read the video until it expires or is deleted. The MP4 container header is checked; this is not a malware scan or transcoder. An optional storage-host allowlist supports external video URLs. YouTube transfers stream without buffering the whole file, refuse redirects, require a video MIME type and known length, and cap size at 100 MB.
+- Up to 100 queue/history entries. Jobs are claimed atomically before external API calls. No automatic retry of errors or ambiguous side effects, to avoid duplicate posts. `sending` after an interrupted process requires operator reconciliation with the platform. Finished/failed history can be removed; this does not delete a remote post.
 
----
+## Local setup
 
-## Quick start
-
-1. **Google OAuth setup** — section 1 below (creates the YouTube refresh token).
-2. **Add the GitHub secrets** — `YOUTUBE_CLIENT_ID`, `YOUTUBE_CLIENT_SECRET`,
-   `YOUTUBE_REFRESH_TOKEN` (and optionally `INSTAGRAM_ACCOUNT_ID`,
-   `INSTAGRAM_ACCESS_TOKEN`).
-3. **Configure Instagram** — edit `config.json` → `instagram` section
-   (section 3 has a field-by-field "what to put in" table).
-4. Push to GitHub. The workflow in
-   [.github/workflows/youtube-shorts-backup.yml](.github/workflows/youtube-shorts-backup.yml)
-   runs every 15 minutes and on every manual "Run workflow".
-
----
-
-## 1. Google OAuth setup (YouTube authentication)
-
-The workflow never asks you to log in. You do the OAuth consent **once on your
-own computer**, keep the resulting refresh token as a GitHub secret, and the
-workflow exchanges it for short-lived access tokens forever.
-
-### 1.1 Create a Google Cloud project
-
-1. Go to <https://console.cloud.google.com/> and create a project
-   (e.g. `autoshortsync`).
-2. **APIs & Services → Library → search "YouTube Data API v3" → Enable.**
-
-### 1.2 Configure the OAuth consent screen
-
-1. **APIs & Services → OAuth consent screen**.
-2. Choose **External**, fill in the app name and your email.
-3. Scopes: click **Add or remove scopes** and select
-   `.../auth/youtube.readonly` (read-only YouTube access).
-4. **Important:** set the app's **Publishing status** to **In production**
-   (bottom of the OAuth consent screen page). If it stays in **Testing** mode,
-   Google expires the refresh token after **7 days** and the workflow stops.
-   Read-only YouTube access is low risk; if Google asks you to verify the app,
-   complete the verification.
-
-### 1.3 Create the OAuth client
-
-1. **APIs & Services → Credentials → Create Credentials → OAuth client ID**.
-2. Application type: **Web application**.
-3. Under **Authorized redirect URIs**, add:
-   ```
-   http://localhost:8080/callback            (for get_refresh_token.py)
-   http://localhost:8080/google/callback     (for the one-page auth server)
-   ```
-4. Copy the **Client ID** and **Client secret**.
-
-### 1.4 Mint the refresh token (one time, on your computer)
-
-```bash
-pip install yt-dlp
-python scripts/get_refresh_token.py \
-  --client-id YOUR_CLIENT_ID \
-  --client-secret YOUR_CLIENT_SECRET
+```sh
+npm ci
+cp .env.example .env
+# In bash, enter a new strong password without echoing or putting it in shell history:
+read -rs -p 'Workspace password: ' P; echo
+printf '%s' "$P" | npm run --silent password
+unset P
+# Copy the resulting PASSWORD_HASH into .env. Never commit .env or the hash.
+node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+# Set TOKEN_KEY to that output in .env.
+npm start
 ```
 
-It opens your browser, you pick the channel and click **Allow**. The script then
-prints:
+Set `APP_URL=http://localhost:3000` for local development, or the **exact HTTPS origin** of your deployment (no trailing slash). For an Arena live preview use its HTTPS origin, not localhost. The server binds to `0.0.0.0:3000`. All browser requests use same-origin relative paths.
 
-```
-YOUTUBE_CLIENT_ID      = ...
-YOUTUBE_CLIENT_SECRET  = ...
-YOUTUBE_REFRESH_TOKEN  = ...
-```
+SQLite under ignored `data/` works for local development. On Suga, mount a persistent volume at `/data` and set `DATA_DIR=/data` (the Dockerfile default). Keep exactly **one replica and one Node process** with SQLite. Production refuses to start unless `DATA_DIR` is absolute or `DATABASE_URL` is set; the operator must actually mount durable storage. Back up the volume **and** encryption key; changing `TOKEN_KEY` makes existing tokens unreadable. An optional PostgreSQL backend supports a shared atomic state row; use verified TLS, scoped credentials and backups if choosing that alternative. Uploaded media still needs the persistent volume. Schema creation is automatic. Passwords, tokens, local state, and media are not committed. For the supplied workspace, the requested password was configured only in the ignored local environment; it is not included in this repository. Treat any password shared in chat as exposed and change it before public use.
 
-**Easiest option — one-page authorization for Google *and* Instagram:**
+## Platform configuration (unavoidable one-time owner setup)
 
-```bash
-python scripts/auth_server.py
-```
+Create official developer applications in each platform's console. Put their client IDs and secrets into server environment variables; **do not send secrets in chat**. Then the dashboard offers direct platform login/consent, without typing platform credentials into Suga.
 
-Open <http://localhost:8080>, paste your Google client ID/secret and Meta app
-ID/secret, then click **Authorize Google / YouTube** and **Authorize Instagram**.
-The page prints every value to paste into GitHub Secrets — including the
-Instagram account ID and the Page access token. The raw authorization links are
-shown on the page too (also at `/links`):
+| Platform | Environment prefix | Exact callback path | Notes |
+| --- | --- | --- | --- |
+| YouTube | `YOUTUBE_CLIENT_ID`, `YOUTUBE_CLIENT_SECRET` | `/oauth/youtube/callback` | Google web OAuth client; enable YouTube Data API. Upload and readonly scopes. Testing-mode refresh expiry, verification, quota and private-upload restrictions apply. |
+| Instagram | `INSTAGRAM_CLIENT_ID`, `INSTAGRAM_CLIENT_SECRET` | `/oauth/instagram/callback` | Instagram API with Instagram Login. Professional account required. `instagram_business_basic`, `instagram_business_content_publish`; configure approved testers or obtain app review. This is not the Facebook Login/Page-token flow. |
+| Threads | `THREADS_CLIENT_ID`, `THREADS_CLIENT_SECRET` | `/oauth/threads/callback` | Threads app; `threads_basic`, `threads_content_publish`; app review/tester requirements. |
+| TikTok | `TIKTOK_CLIENT_ID`, `TIKTOK_CLIENT_SECRET` | `/oauth/tiktok/callback` | Login Kit + Content Posting API with `user.info.basic,video.publish`. Client ID here is TikTok's client key. URL ownership verification for pull-from-URL, app audit, creator privacy choices and content restrictions apply. This private-only implementation is not a substitute for passing TikTok's UX/audit review. |
 
-```
-Google : https://accounts.google.com/o/oauth2/v2/auth?client_id=...&redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Fgoogle%2Fcallback&scope=...&access_type=offline&prompt=consent
-Meta   : https://www.facebook.com/v21.0/dialog/oauth?client_id=...&redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Finstagram%2Fcallback&scope=instagram_basic%2Cinstagram_content_publish%2Cpages_show_list%2Cpages_read_engagement
-```
+Prepend your exact `APP_URL` to each callback. Register URLs in the provider consoles. Only approved permissions can be granted; no app can obtain “manage everything” without platform approval or consent. Connection success does not guarantee permission to publish a given video.
 
-### 1.5 Set up the Meta / Instagram app (for auto-publish)
+App uploads need no external storage configuration. Optionally add operator-controlled public video storage hostnames to `MEDIA_HOSTS`, comma-separated. Example: `media.your-domain.example`. Use a direct HTTPS MP4 URL readable by all selected platforms, with sufficient expiry. Never allow a general proxy, arbitrary user-controlled storage, a localhost/private-address hostname, or a shortener. DNS for allowed media hosts is trusted configuration; this is not an arbitrary-URL fetch service. Do not paste YouTube watch URLs. Vertical format, codec, duration, size, rights, API usage and account eligibility must meet each platform's current rules.
 
-1. Go to <https://developers.facebook.com/> → **My Apps → Create App**
-   (type "Business" or "Other").
-2. Add the **Instagram Graph API** product (and **Facebook Login** if you want
-   the clickable login flow).
-3. In **Facebook Login → Settings → Valid OAuth Redirect URIs**, add:
-   ```
-   http://localhost:8080/instagram/callback
-   ```
-4. Make sure your Instagram account is a **Business/Creator** account and is
-   linked to a **Facebook Page** (Instagram app → Settings → Account → Linked
-   accounts, or Page Settings → Instagram).
-5. Add yourself under **App Roles → Testers** (or make yourself admin) so you
-   can authorize while the app is in development mode.
-6. The token needs these permissions: `instagram_basic`,
-   `instagram_content_publish`, `pages_show_list`, `pages_read_engagement`.
-   Meta may ask for an app review before other accounts can use it — that does
-   not affect your own account.
+The application never asks for your social passwords. To disconnect fully, also revoke Suga in each platform's app settings: dashboard disconnect deletes the local encrypted credential, not the upstream grant. An in-flight publish may already have been accepted when you disconnect.
 
-### 1.6 Add the GitHub secrets
+## Deploy on Suga only (free plan)
 
-Repo → **Settings → Secrets and variables → Actions → New repository secret**:
+Suga is the hosting service at **[suga.app](https://suga.app/)**, not an address this application can take over. Use the free **generated HTTPS `*.suga.run` URL** from your service. The [Suga quickstart](https://docs.suga.app/quickstart) describes generated addresses. Custom domains are not included on its Free plan according to the [pricing table](https://suga.app/pricing).
 
-| Secret | Value |
-| --- | --- |
-| `YOUTUBE_CLIENT_ID` | Client ID from 1.3 |
-| `YOUTUBE_CLIENT_SECRET` | Client secret from 1.3 |
-| `YOUTUBE_REFRESH_TOKEN` | Refresh token printed in 1.4 |
-| `INSTAGRAM_ACCOUNT_ID` | Instagram Business/Creator ID from the auth page |
-| `INSTAGRAM_ACCESS_TOKEN` | Page access token from the auth page |
-| `BACKUP_REPO` | Optional: `you/youtube-backups` |
-| `BACKUP_TOKEN` | Optional: GitHub PAT with `repo` scope |
+As checked on 2026-12-09, Suga advertises a Free plan with no credit card: one project, one environment, one replica, 0.1 vCPU, 256 MiB RAM and 1 GB storage. These are tight limits, not unlimited video hosting. This app uses a single container, SQLite on a volume, and streamed video transfers to fit a small private workspace. Live resource use and provider behavior still need verification; pricing/limits can change. Do not enable a paid upgrade to deploy this repository.
 
-> The refresh token stays valid until you revoke access at
-> <https://myaccount.google.com/permissions>. If you ever revoke it, run 1.4
-> again and update the secret.
+### Owner steps in the Suga dashboard
 
----
+1. Sign up/sign in at [dashboard.suga.app](https://dashboard.suga.app/signup) and choose the **Free** plan. Import this GitHub repository as a new project. Choose the checked-in **Dockerfile** for the Node container. This repo contains no other hosting integration.
+2. Keep **one replica**, within the free CPU/RAM allocation. Attach a persistent volume within the 1 GB free allowance at **`/data`**. Ensure it is writable by container UID/GID **1000:1000** (`node`). Do not use ephemeral disk for your database or uploads. An empty/new volume resets account connections, login counters, sessions and jobs; losing it is not a supported password recovery method.
+3. Expose container port **3000** through Suga's generated **public HTTPS URL** (Networking → Addresses → Add public URL). Use `/healthz` as the health-check path. Save the generated origin; do not guess one.
+4. In the service's saved environment/secret variables, set:
+   - `NODE_ENV=production`, `PORT=3000`, `DATA_DIR=/data` (also in the Dockerfile).
+   - `APP_URL=https://<the-actual-generated-host>.suga.run` (exact real origin, no slash).
+   - `PASSWORD_HASH` and `TOKEN_KEY` generated locally as above. Set a new password before public deployment; the requested password is only configured in the ignored development environment.
+   - Each official platform's client ID/secret after completing developer-app setup.
+   - Optionally `MEDIA_HOSTS` for your own external video hosts; leave empty if uploading to this app.
+5. Save variables, review the draft, and deploy. Register that exact generated origin plus each callback path with the platform developer consoles. Missing security configuration stops startup rather than creating an open site.
+6. Visit the generated HTTPS URL, enter your workspace password, authorize accounts, upload your short, enter title/description/hashtags, select destinations, and confirm publication. The worker checks queued and processing deliveries every 30 seconds while the service is running. The **Process / check status** button can also advance a job. Paused or stopped services cannot run automation.
+7. Test a small private video first, check each platform's result, and monitor Suga's memory/storage and platform quota. Instagram and Threads can publish publicly even during tests. TikTok pull-from-URL requires verifying URL ownership; the provider may not accept a generated hosting subdomain for verification. If so, TikTok delivery cannot work on that address without an approved ownership-verification method; there is no bypass in this app.
 
-## 2. Where the backup is stored
+No Suga account was accessed, deployment created, public hostname assigned or paid service provisioned by this change. Arena has no Suga connector in this session. The owner must complete dashboard setup. A Docker daemon is not available in the development sandbox, so the container build remains unverified. The Node app and test suite run directly in the sandbox.
 
-**Option A — this repository (default).** Everything is committed to
-`backups/` on the current branch. No extra setup.
+No application can promise “no hacker.” Enable Suga's available WAF/rate controls, secure your accounts with MFA, rotate secrets, patch dependencies, restrict volume access and keep backups. A shared workspace password is not a multi-user identity system or MFA. Public health status and unlisted media links do not grant dashboard access. `PREVIEW_EMBED=true` is only for the Arena development preview; leave it unset on Suga so framing is denied.
 
-**Option B — a separate backup repository** (recommended for large channels):
+### Media cleanup
 
-1. Create an empty GitHub repo with a `README.md` (e.g. `you/youtube-backups`).
-   Make it **public** if you want Instagram auto-publishing to work (section 3).
-2. Create a PAT with the **repo** scope: GitHub → Settings → Developer settings →
-   Personal access tokens → Tokens (classic) → `repo`.
-3. Add secrets `BACKUP_REPO` = `you/youtube-backups` and `BACKUP_TOKEN` = the PAT.
-4. Set `"repo": "you/youtube-backups"` in `config.json` (or just rely on the
-   `BACKUP_REPO` secret).
+Expired uploads are deleted during worker sweeps. To remove an unneeded upload early, send an authenticated same-origin `DELETE /api/media/<id>` request (the ID is in its URL). Deletion is blocked while a queued/processing/sending job needs the file. Removing a queue/history record does not remove its media or remote post. The browser currently exposes upload and publishing controls, not a media-library management screen. Do not upload irreplaceable originals; keep your own backups.
 
-The backup also creates/updates a GitHub **Release** called `youtube-shorts`
-and attaches each MP4 as a release asset. That public asset URL is what
-Instagram downloads the video from.
+## Tests
 
-**Large videos?** Consider Git LFS so your repo does not explode:
-
-```bash
-git lfs install
-git lfs track "backups/videos/**"
-git add .gitattributes && git commit -m "Track backup videos with LFS"
+```sh
+npm test
+npm audit --omit=dev --audit-level=high
 ```
 
----
-
-## 3. Instagram auto-sync — what to put in
-
-### 3.1 Prerequisites (only needed for auto-publish)
-
-Instagram only allows automatic posting through the **Instagram Graph API**,
-which requires the items below. The easiest way to get the token and account ID
-is the one-page auth server from section 1.5:
-
-```bash
-python scripts/auth_server.py   # then click "Authorize Instagram"
-```
-
-- an **Instagram Professional account** (Business or Creator), not a personal one;
-- a **Facebook Page** connected to that Instagram account;
-- a **Facebook app** with the **Instagram Graph API** product added;
-- a **long-lived Page access token** with the permissions
-  `instagram_content_publish`, `instagram_basic`, `pages_read_engagement`;
-- the **Instagram Business Account ID** (find it with
-  `GET https://graph.facebook.com/v21.0/{page-id}?fields=instagram_business_account`
-  — the `id` inside `instagram_business_account`).
-
-If you do not want to set that up, leave `"publish": false`. AutoShortSync will
-still generate every caption + hashtag file and put it in `instagram_queue/` for
-copy-paste posting.
-
-### 3.2 The Instagram config — field by field
-
-Edit `config.json` → `"instagram"`:
-
-| Field | What to put in | Example |
-| --- | --- | --- |
-| `enabled` | `true` to generate Instagram captions for every new Short | `true` |
-| `publish` | `true` = post the Reel automatically; `false` = only write files to `instagram_queue/` | `false` |
-| `account_id` | Your Instagram Business/Creator account ID. You can also put it in the `INSTAGRAM_ACCOUNT_ID` secret instead | `"17841405793187414"` |
-| `access_token` | Long-lived Facebook Page access token. You can also use the `INSTAGRAM_ACCESS_TOKEN` secret | `"EAA..."` |
-| `caption_template` | The caption text. Supports `{title}`, `{description}`, `{url}`, `{channel}`, `{date}`, `{hashtags}`, `{credit}` | see below |
-| `hashtags` | Your hashtags as a list. `#` is optional; it is added automatically | `["shorts", "comedy", "fyp"]` |
-| `hashtag_source` | Where hashtags come from: `config`, `video_tags`, `text`, or combinations joined with `+` | `"config+video_tags"` |
-| `max_hashtags` | Maximum hashtags to include (Instagram limit is 30) | `30` |
-| `credit` | Optional line appended to the caption (e.g. your handle) | `"🎥 @mychannel"` |
-| `video_url_template` | Public MP4 URL template, e.g. `"https://cdn.example.com/{id}.mp4"`. Leave empty to use the GitHub release asset | `""` |
-| `queue_directory` | Folder for ready-to-post files when `publish` is `false` | `"instagram_queue"` |
-| `post_all_videos` | `true` to also post regular (non-Short) videos | `false` |
-| `api_version` | Facebook Graph API version | `"v21.0"` |
-
-### 3.3 Caption template placeholders
-
-| Placeholder | Becomes |
-| --- | --- |
-| `{title}` | YouTube video title |
-| `{description}` | Full YouTube description |
-| `{url}` | `https://youtu.be/<videoId>` |
-| `{channel}` | Your channel name |
-| `{date}` | Upload date (`YYYY-MM-DD`) |
-| `{hashtags}` | The generated hashtag block |
-| `{credit}` | The `credit` value |
-
-Default template:
-
-```
-{title}
-
-{description}
-
-🎬 Full video on YouTube: {url}
-{hashtags}
-```
-
-If your template has no `{hashtags}`, the hashtags are appended automatically.
-
-### 3.4 Hashtags — what to put in
-
-- Put **5–15 of your own hashtags** in `instagram.hashtags`. They are added to
-  every Short.
-- `hashtag_source: "config+video_tags"` also pulls the **video's YouTube tags**,
-  so each Short gets topical hashtags automatically.
-- Add `"text"` too (e.g. `"config+video_tags+text"`) to also pick up `#tags`
-  written in your title/description.
-- The list is deduplicated (case-insensitive) and capped at `max_hashtags`
-  (max 30).
-- Good mix: 3–5 niche + 3–5 mid-size + 3–5 broad. Example set:
-
-```json
-"hashtags": [
-  "shorts", "reels", "viral", "explore", "fyp", "trending",
-  "youtube", "ytshorts", "reelsvideo", "shortsvideo",
-  "comedy", "funny", "meme", "gaming", "tech", "food", "travel"
-]
-```
-
-### 3.5 Auto-publish vs. queue
-
-- `publish: false` (default): every new Short gets
-  `instagram_queue/<videoId>/caption.txt` (full caption + hashtags) and
-  `post.json`. Copy the caption into Instagram and post manually.
-- `publish: true`: the Reel is published through the Graph API using the
-  GitHub release asset as the video source. Requires the prerequisites in 3.1
-  and a **public** backup repo (or `video_url_template`).
-- Failures never lose work: if credentials or a public URL are missing, the
-  post is queued and the state file records why
-  (`queued_no_credentials`, `queued_no_public_url`, `failed`).
-
-### 3.6 Instagram secrets
-
-| Secret | Value |
-| --- | --- |
-| `INSTAGRAM_ACCOUNT_ID` | Instagram Business/Creator ID (optional; overrides config) |
-| `INSTAGRAM_ACCESS_TOKEN` | Long-lived Page access token (optional; overrides config) |
-
----
-
-## 4. GitHub Actions workflow
-
-`.github/workflows/youtube-shorts-backup.yml`:
-
-- runs **every 15 minutes** (`*/15 * * * *`) and on **workflow_dispatch**;
-- checks that the Google secrets exist and fails with a clear message if not;
-- installs `yt-dlp`, runs `python scripts/youtube_sync.py`;
-- the script commits and pushes the backup itself, so no extra steps are needed;
-- `permissions: contents: write` lets the workflow push to `backups/`;
-- `concurrency` prevents two runs from racing.
-
-**Manual run:** Actions → "YouTube Shorts Backup & Instagram Sync" →
-**Run workflow** → optionally tick **backfill** (re-process every upload) or
-**dry-run** (print the plan, download and post nothing).
-
----
-
-## 5. Full config reference
-
-### `youtube`
-
-| Field | Default | Meaning |
-| --- | --- | --- |
-| `uploads_max_results` | `50` | How many recent uploads to scan |
-| `shorts_max_seconds` | `180` | Max duration counted as a Short (Shorts can be 3 min) |
-| `shorts_hashtag` | `"#shorts"` | Hashtag used for detection |
-| `shorts_hashtag_required` | `false` | Require the hashtag as well as the duration |
-| `include_regular_videos` | `true` | Back up **all** uploads; Instagram still only receives Shorts |
-| `backup_comments` | `true` | Save top comments |
-| `backup_subtitles` | `false` | Download subtitles/CC (`subtitle_langs`) |
-| `download_format` | `bv*[height<=1080]+ba/b[height<=1080]/b` | yt-dlp format selector |
-| `download_merge_format` | `mp4` | Container for the merged file |
-| `download_retries` | `3` | yt-dlp retries |
-| `skip_existing_downloads` | `true` | Reuse the file if it is already backed up |
-
-### `backup`
-
-| Field | Default | Meaning |
-| --- | --- | --- |
-| `directory` | `"backups"` | Backup folder |
-| `commit` | `true` | Commit + push after each run |
-| `git_user_name` / `git_user_email` | bot identity | Commit author |
-| `repo` | `""` | Separate backup repo (`owner/repo`); empty = this repo |
-| `branch` | `""` | Branch to push; empty = current/default branch |
-| `release_enable` | `true` | Create/update the release with MP4 assets |
-| `release_tag` / `release_name` | `youtube-shorts` | Release to attach videos to |
-
----
-
-## 6. Backup folder structure
-
-```
-backups/
-├── processed_videos.json          # state: which uploads were handled
-└── videos/
-    └── <videoId>/
-        ├── video.mp4              # the actual upload
-        ├── thumbnail.jpg
-        ├── metadata.json          # snippet, stats, status, channel, duration
-        ├── description.txt        # raw YouTube description
-        ├── caption.txt            # title + description
-        ├── hashtags.txt
-        ├── comments.json          # top comments (if enabled)
-        └── instagram/
-            ├── caption.txt        # ready-to-post caption with hashtags
-            └── hashtags.txt
-instagram_queue/
-└── <videoId>/
-    ├── post.json                  # caption, hashtags, video path
-    └── caption.txt
-```
-
----
-
-## 7. Run locally
-
-```bash
-pip install -r requirements.txt
-export YOUTUBE_CLIENT_ID=...
-export YOUTUBE_CLIENT_SECRET=...
-export YOUTUBE_REFRESH_TOKEN=...
-
-python scripts/youtube_sync.py --dry-run     # plan only
-python scripts/youtube_sync.py --list        # list uploads
-python scripts/youtube_sync.py               # real run
-python scripts/youtube_sync.py --backfill    # re-process everything
-```
-
----
-
-## 8. Troubleshooting
-
-| Problem | Fix |
-| --- | --- |
-| `missing required secrets` | Add the three `YOUTUBE_*` secrets (section 1.6) |
-| `Token refresh failed (HTTP 400)` | Refresh token revoked or expired — re-run `get_refresh_token.py` and update the secret. If the consent screen was in Testing mode, the token expires after 7 days; set it to **In production** |
-| Redirect URI rejected in Google Cloud | Use application type **Desktop app**, or register `http://localhost:8080/callback` exactly as shown |
-| `yt-dlp is not installed` | `pip install -r requirements.txt` |
-| `No channel found for this account` | The OAuth account has no channel; pick the right Google account |
-| Instagram post queued, not published | Check `INSTAGRAM_*` credentials and that the backup repo is public |
-| Shorts longer than 60 s are skipped | Raise `youtube.shorts_max_seconds` (default is 180) |
-| Private videos are not downloaded | `yt-dlp` cannot fetch private uploads; public/unlisted work fine |
-| Regular vertical videos get posted to Instagram | Set `shorts_hashtag_required: true` and lower `shorts_max_seconds` to 60 |
-| Workflow does not run on schedule | Scheduled workflows only run on the **default branch**; also check Actions are enabled |
-| `429` from YouTube | Quota exceeded; reduce `uploads_max_results` |
-
----
-
-## 9. Security notes
-
-- Never commit `config.json` secrets, `.env`, or token files — secrets live in
-  GitHub Secrets / environment variables only.
-- The YouTube refresh token grants read access to your channel. Store it as a
-  secret and treat it like a password.
-- Use a dedicated backup repo and a fine-grained PAT with the minimum scope
-  (`contents: write` only) if you use a separate repo.
-- The workflow only requests the read-only YouTube scope.
+Tests cover password lockout including concurrent attempts, fake-IP non-bypass, session expiry/logout, HTTPS cookie flags, Origin checks, invalid OAuth state, missing credentials, token encryption/tampering, allowlisted URLs, consent validation, shared captions, local upload access/expiry/validation, and mocked queue delivery. Tests do not publish real videos or prove app-review approval. PostgreSQL and Suga live deployment need separate integration verification. OAuth provider APIs are unreachable from the restricted development sandbox; platform adapters remain unverified against live services.
