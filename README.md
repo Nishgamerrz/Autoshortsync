@@ -34,7 +34,7 @@ npm start
 
 Set `APP_URL=http://localhost:3000` for local development, or the **exact HTTPS origin** of your deployment (no trailing slash). For an Arena live preview use its HTTPS origin, not localhost. The server binds to `0.0.0.0:3000`. All browser requests use same-origin relative paths.
 
-SQLite under ignored `data/` works for local development. On Suga, mount a persistent volume at `/data` and set `DATA_DIR=/data` (the Dockerfile default). Keep exactly **one replica and one Node process** with SQLite. Production refuses to start unless `DATA_DIR` is absolute or `DATABASE_URL` is set; the operator must actually mount durable storage. Back up the volume **and** encryption key; changing `TOKEN_KEY` makes existing tokens unreadable. An optional PostgreSQL backend supports a shared atomic state row; use verified TLS, scoped credentials and backups if choosing that alternative. Uploaded media still needs the persistent volume. Schema creation is automatic. Passwords, tokens, local state, and media are not committed. For the supplied workspace, the requested password was configured only in the ignored local environment; it is not included in this repository. Treat any password shared in chat as exposed and change it before public use.
+SQLite under ignored `data/` works for local development. On Suga, mount a persistent volume at `/data` and set `DATA_DIR=/data` (the Dockerfile default). Keep exactly **one replica and one Node process** with SQLite. Production keeps the private workspace unavailable unless `DATA_DIR` is absolute or `DATABASE_URL` is set; the operator must actually mount durable storage. Back up the volume **and** encryption key; changing `TOKEN_KEY` makes existing tokens unreadable. An optional PostgreSQL backend supports a shared atomic state row; use verified TLS, scoped credentials and backups if choosing that alternative. Uploaded media still needs the persistent volume. Schema creation is automatic. Passwords, tokens, local state, and media are not committed. For the supplied workspace, the requested password was configured only in the ignored local environment; it is not included in this repository. Treat any password shared in chat as exposed and change it before public use.
 
 ## Platform configuration (unavoidable one-time owner setup)
 
@@ -70,8 +70,8 @@ As checked on 2026-12-09, Suga advertises a Free plan with no credit card: one p
    - `PASSWORD_HASH` and `TOKEN_KEY` generated locally as above. Set a new password before public deployment; the requested password is only configured in the ignored development environment.
    - Each official platform's client ID/secret after completing developer-app setup.
    - Optionally `MEDIA_HOSTS` for your own external video hosts; leave empty if uploading to this app.
-5. Save variables, review the draft, and deploy. Register that exact generated origin plus each callback path with the platform developer consoles. Missing security configuration stops startup rather than creating an open site.
-6. Visit the generated HTTPS URL, enter your workspace password, authorize accounts, upload your short, enter title/description/hashtags, select destinations, and confirm publication. The worker checks queued and processing deliveries every 30 seconds while the service is running. The **Process / check status** button can also advance a job. Paused or stopped services cannot run automation.
+5. Save variables, review the draft, and deploy. Register that exact generated origin plus each callback path with the platform developer consoles. Missing security configuration keeps the workspace closed with HTTP 503; the HTTP health endpoint remains available.
+6. Visit the generated HTTPS URL, enter your workspace password, authorize accounts, upload your short, enter title/description/hashtags, select destinations, and confirm publication. The worker checks queued and processing deliveries every 60 seconds by default while the service is running. The **Process / check status** button can also advance a job. Paused or stopped services cannot run automation.
 7. Test a small private video first, check each platform's result, and monitor Suga's memory/storage and platform quota. Instagram and Threads can publish publicly even during tests. TikTok pull-from-URL requires verifying URL ownership; the provider may not accept a generated hosting subdomain for verification. If so, TikTok delivery cannot work on that address without an approved ownership-verification method; there is no bypass in this app.
 
 No Suga account was accessed, deployment created, public hostname assigned or paid service provisioned by this change. Arena has no Suga connector in this session. The owner must complete dashboard setup. A Docker daemon is not available in the development sandbox, so the container build remains unverified. The Node app and test suite run directly in the sandbox.
@@ -90,3 +90,42 @@ npm audit --omit=dev --audit-level=high
 ```
 
 Tests cover password lockout including concurrent attempts, fake-IP non-bypass, session expiry/logout, HTTPS cookie flags, Origin checks, invalid OAuth state, missing credentials, token encryption/tampering, allowlisted URLs, consent validation, shared captions, local upload access/expiry/validation, and mocked queue delivery. Tests do not publish real videos or prove app-review approval. PostgreSQL and Suga live deployment need separate integration verification. OAuth provider APIs are unreachable from the restricted development sandbox; platform adapters remain unverified against live services.
+
+## Suga connection-refused / crash-loop troubleshooting
+
+“upstream connect error … Connection refused” means the proxy could not reach a listening app, not necessarily an OAuth problem or proof of resource overuse. This version binds HTTP before storage initialization. Missing settings keep the workspace closed with HTTP 503 instead of terminating the process. It retries setup every 30 seconds; environment changes still require saving/redeploying the service.
+
+1. Deploy the newest Git commit using the **Dockerfile**, not a Python build or an old cached image. The Docker command is `node src/server.js`; do not override it with a different start command.
+2. In Suga Networking set the public URL's **target/service port to 3000**, matching `PORT=3000`. Keep one replica.
+3. Set the liveness/startup probe to **`/healthz`** on port 3000. It returns 200 when HTTP is alive. **`/readyz`** returns 200 only once storage and security configuration are ready. During incomplete setup `/` returns 503. This is intentional: do not remove authentication to make it return 200.
+4. Verify `APP_URL` is the exact generated HTTPS origin with no trailing slash; set `PASSWORD_HASH` to a generated scrypt hash (not your plain password), and `TOKEN_KEY` to a base64 encoded random 32-byte key. Never regenerate a working TOKEN_KEY casually: previously stored account tokens would be unreadable.
+5. Mount the persistent volume at `/data`. The container entrypoint initializes the mount's top-level owner to UID/GID 1000 and immediately drops privileges to `node`. If your host runs the container as a non-root user or forbids `chown`, configure the volume ownership in Suga. Never delete the volume as a troubleshooting step. Existing files created under a different owner may need an administrator to repair permissions.
+6. Read **runtime/container logs**, not just build logs. Safe diagnostic codes: `CONFIG_APP_URL`, `CONFIG_PASSWORD_HASH`, `CONFIG_TOKEN_KEY`, `CONFIG_STORAGE` mean missing/invalid settings; `EACCES`/`EPERM` mean permissions; `ENOSPC` means full storage; `ECONNREFUSED`/`ETIMEDOUT` can indicate a configured PostgreSQL connection is unavailable. Do not set `DATABASE_URL` for the SQLite setup. Logs print codes and variable names, not secrets.
+7. For resource diagnosis temporarily set `WORKER_ENABLED=false`, save and redeploy. The login and dashboard still work, but only authenticated manual processing advances jobs. Default background interval is now **60 seconds** (minimum 30); override with `WORKER_INTERVAL_SECONDS` if needed.
+
+Low-resource safeguards: Docker sets a 128 MiB V8 old-heap limit and one libuv worker thread; login admission is bounded to eight requests; only one job's network deliveries run at a time per process; videos stream to YouTube instead of buffering whole files; SQLite page cache is limited to roughly 2 MiB and PostgreSQL pool to one connection. There is no busy-poll loop. These controls reduce resource spikes but **do not guarantee total process memory below 256 MiB or zero CPU throttling**. V8 heap is not total RSS. Use Suga's actual OOM/exit-code/CPU/memory graphs to diagnose. Keep the free resource limit enforced and use host-level rate limiting against abusive traffic.
+
+If still failing, share the last 30–50 **runtime** log lines, exit code/restart reason, target port, and memory/CPU graph. Hide all credentials and database URLs. Without those logs we cannot confirm whether the remaining cause is OOM, build failure, networking, permissions or configuration.
+
+
+## Current site address (updated)
+
+Set this exact value in Suga, save, and redeploy:
+
+```env
+APP_URL=https://7039fqku9udj-production-w582t35u.us-central1.suga.run
+PORT=3000
+DATA_DIR=/data
+WORKER_INTERVAL_SECONDS=60
+```
+
+The hostname is public configuration, not a secret. It is documented here but not hardcoded as a runtime default. Keep your existing `PASSWORD_HASH` and `TOKEN_KEY` in Suga secret settings. The source repository cannot modify your saved hosting environment.
+
+Register these exact OAuth redirect URLs in the matching official developer app:
+
+- YouTube: `https://7039fqku9udj-production-w582t35u.us-central1.suga.run/oauth/youtube/callback`
+- Instagram Login: `https://7039fqku9udj-production-w582t35u.us-central1.suga.run/oauth/instagram/callback`
+- Threads: `https://7039fqku9udj-production-w582t35u.us-central1.suga.run/oauth/threads/callback`
+- TikTok: `https://7039fqku9udj-production-w582t35u.us-central1.suga.run/oauth/tiktok/callback`
+
+Remove obsolete callback URLs only after confirming no other application uses them. A hostname change requires reauthorization from this website: old host session cookies do not transfer. Do not rotate the encryption key or wipe storage just because the hostname changed.
