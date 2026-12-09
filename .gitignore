@@ -1,13 +1,7 @@
-# Secrets / local token dumps
+node_modules/
 .env
-*.token.json
-tokens.json
-
-# Cloned backup repository (when backup.repo points to another repo)
-.autoshortsync/
-
-# Python
-__pycache__/
-*.pyc
-.venv/
-venv/
+.env.*
+!.env.example
+data/
+coverage/
+*.log
