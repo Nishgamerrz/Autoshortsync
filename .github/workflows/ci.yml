@@ -20,7 +20,7 @@ jobs:
         run: |
           docker volume create suga-smoke
           docker run -d --name suga-smoke --memory=256m -p 3000:3000 -v suga-smoke:/data autoshortsync:test
-          curl --retry 15 --retry-connrefused --retry-delay 2 --fail http://localhost:3000/healthz
+          curl --retry 15 --retry-all-errors --retry-connrefused --retry-delay 2 --fail http://localhost:3000/healthz
           test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/readyz)" = 503
           test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/)" = 503
           docker exec suga-smoke sh -c 'test "$(stat -c %u /data)" = 1000'
@@ -33,7 +33,7 @@ jobs:
           KEY=$(node -e "console.log(require('crypto').randomBytes(32).toString('base64'))")
           docker volume create suga-ready
           docker run -d --name suga-ready --memory=256m -p 3000:3000 -v suga-ready:/data -e APP_URL=https://ci.example.test -e PASSWORD_HASH="$HASH" -e TOKEN_KEY="$KEY" autoshortsync:test
-          curl --retry 15 --retry-connrefused --retry-delay 2 --fail http://localhost:3000/readyz
+          curl --retry 15 --retry-all-errors --retry-connrefused --retry-delay 2 --fail http://localhost:3000/readyz
           curl --fail http://localhost:3000/ -o /dev/null
           docker exec suga-ready sh -c 'test -f /data/suga.sqlite && grep -Eq "Uid:[[:space:]]+1000" /proc/1/status'
           docker stats --no-stream suga-ready
